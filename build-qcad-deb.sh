@@ -1,36 +1,43 @@
 #!/bin/bash
 # build-qcad-deb.sh - build a self-contained QCAD .deb from upstream sources.
 #
-# Fetches qcad, qtjsapi and qcadjsapi (github.com/qcad) at the same release
-# tag, builds them with Qt 6 and packages the result with its own copy of Qt
-# under /opt/qcad, so the .deb also runs on systems whose Qt is too old
-# (e.g. Ubuntu 24.04 with Qt 6.4).
+# The package runs on Ubuntu 22.04 and newer (also Ubuntu 24.04, Debian 13).
+# To get there it:
+#   * compiles with clang against an Ubuntu 22.04 system root downloaded
+#     from the Ubuntu archive (glibc 2.35, libstdc++ 12), so the binaries
+#     don't need a newer system than 22.04;
+#   * uses the official Qt 6.8 LTS binaries from qt.io (built for glibc 2.28,
+#     fetched with aqtinstall) and bundles them in /opt/qcad;
+#   * builds qcad plus its JavaScript engine (qtjsapi, qcadjsapi) from
+#     github.com/qcad at the same release tag.
 #
-# Build host: needs Qt >= 6.5 from the distribution, e.g. Debian 13 (trixie)
-# or Ubuntu 25.04+. Ubuntu 24.04 itself cannot BUILD it (Qt 6.4), but can
-# INSTALL the result. Run as root, or with --no-deps after installing the
-# packages listed in install_deps() yourself.
+# Build host: any reasonably recent Debian or Ubuntu (Ubuntu 22.04 works
+# too), with network access. Run as root, or with --no-deps after
+# installing the packages listed in install_deps() yourself.
 #
 # Usage: build-qcad-deb.sh [--tag vX.Y.Z.W] [--workdir DIR] [--out DIR]
-#                          [--jobs N] [--no-deps]
+#                          [--jobs N] [--qt 6.8.3] [--no-deps]
 #   --tag      release tag to build (default: latest vNN.* tag on qcad/qcad)
-#   --workdir  where sources and build trees go (default: ./qcad-build)
+#   --workdir  where sources, Qt, sysroot and builds go (default: ./qcad-build)
 #   --out      where the .deb is written (default: current directory)
 #   --jobs     parallel compile jobs (default: half the CPUs; the generated
 #              JS bindings need ~2 GB RAM per job)
-#   --no-deps  do not apt-get install build dependencies
-# Re-running with the same workdir reuses the clones and builds incrementally.
+#   --qt       Qt version to bundle (default 6.8.3, the last open-source 6.8 LTS)
+#   --no-deps  do not apt-get install the build host's dependencies
+# Re-running with the same workdir reuses downloads and builds incrementally.
 set -euo pipefail
 
-TAG=""; WORKDIR="$PWD/qcad-build"; OUT="$PWD"; JOBS=$(( ($(nproc) + 1) / 2 )); DEPS_INSTALL=1
+TAG=""; WORKDIR="$PWD/qcad-build"; OUT="$PWD"; JOBS=$(( ($(nproc) + 1) / 2 ))
+QT_VERSION=6.8.3; DEPS_INSTALL=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --tag) TAG="$2"; shift 2;;
         --workdir) WORKDIR="$2"; shift 2;;
         --out) OUT="$2"; shift 2;;
         --jobs) JOBS="$2"; shift 2;;
+        --qt) QT_VERSION="$2"; shift 2;;
         --no-deps) DEPS_INSTALL=0; shift;;
-        -h|--help) sed -n '2,24p' "$0"; exit 0;;
+        -h|--help) sed -n '2,28p' "$0"; exit 0;;
         *) echo "unknown option: $1" >&2; exit 1;;
     esac
 done
@@ -39,29 +46,89 @@ WORKDIR=$(realpath "$WORKDIR"); OUT=$(realpath "$OUT")
 log() { printf '\n==> %s\n' "$*"; }
 
 install_deps() {
-    log "Installing build dependencies"
+    log "Installing build host dependencies"
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq git build-essential cmake ninja-build pkg-config dpkg-dev \
-        qt6-base-dev qt6-base-private-dev qt6-declarative-dev qt6-declarative-private-dev \
-        qt6-svg-dev qt6-tools-dev qt6-tools-dev-tools qt6-l10n-tools qt6-5compat-dev \
-        qt6-positioning-dev qt6-wayland qt6-svg-plugins qt6-image-formats-plugins \
-        libqt6opengl6-dev libgl-dev libglu1-mesa-dev libcups2-dev
+    apt-get install -y -qq git cmake ninja-build clang lld python3-venv dpkg-dev \
+        binutils ubuntu-keyring ca-certificates
 }
 [ $DEPS_INSTALL = 1 ] && install_deps
 
-QTVER=$(dpkg-query -W -f='${Version}' qt6-base-dev 2>/dev/null | sed 's/[+~-].*//')
-if dpkg --compare-versions "${QTVER:-0}" lt 6.5; then
-    echo "Qt ${QTVER:-not found} is too old: building needs Qt >= 6.5 (e.g. Debian 13)." >&2
-    exit 1
+# --- Ubuntu 22.04 system root -------------------------------------------------
+# Packages needed to compile/link (-dev) and the runtime libraries that get
+# bundled (xcb helpers, cups, ...). Downloaded with apt into a private apt
+# state, so the build host's own apt setup is not touched.
+SYSROOT="$WORKDIR/sysroot-jammy"
+SYSROOT_PKGS="libc6-dev libstdc++-12-dev libgcc-12-dev linux-libc-dev libgl-dev
+    libglx-dev libegl-dev libopengl-dev libgles-dev libglu1-mesa-dev
+    libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev
+    libx11-dev libx11-xcb-dev libxcb1-dev libdbus-1-dev libcups2-dev
+    libvulkan-dev zlib1g-dev libxcb-cursor0 libxcb-icccm4 libxcb-image0
+    libxcb-keysyms1 libxcb-render-util0 libxcb-util1 libxcb-xinerama0
+    libxcb-xinput0 libxcb-randr0 libxcb-shape0 libxcb-sync1 libxcb-xfixes0
+    libxcb-xkb1 libxcb-shm0 libxcb-glx0 libwayland-client0 libwayland-cursor0
+    libwayland-egl1 libssl3 libgssapi-krb5-2 libglib2.0-0"
+if [ ! -e "$SYSROOT/.complete" ]; then
+    log "Creating Ubuntu 22.04 system root"
+    A="$WORKDIR/apt-jammy"
+    mkdir -p "$A"/etc/apt/{apt.conf.d,preferences.d,sources.list.d} \
+             "$A"/var/lib/apt/lists/partial "$A"/var/cache/apt/archives/partial \
+             "$A"/var/lib/dpkg "$SYSROOT"
+    touch "$A/var/lib/dpkg/status"
+    cat > "$A/etc/apt/sources.list" <<EOF
+deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu jammy main universe
+deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu jammy-updates main universe
+EOF
+    cat > "$A/apt.conf" <<EOF
+Dir "$A/";
+Dir::State "$A/var/lib/apt";
+Dir::State::status "$A/var/lib/dpkg/status";
+Dir::Cache "$A/var/cache/apt";
+Dir::Etc "$A/etc/apt";
+APT::Architecture "amd64";
+APT::Architectures { "amd64"; };
+EOF
+    APT_CONFIG="$A/apt.conf" apt-get update -qq
+    # shellcheck disable=SC2086
+    APT_CONFIG="$A/apt.conf" DEBIAN_FRONTEND=noninteractive \
+        apt-get install -y -qq --download-only $SYSROOT_PKGS
+    for d in "$A"/var/cache/apt/archives/*.deb; do dpkg-deb -x "$d" "$SYSROOT"; done
+    # absolute symlinks (e.g. libfoo.so -> /lib/...) must point into the root
+    find "$SYSROOT" -type l -lname '/*' | while read -r l; do
+        ln -sfn "$SYSROOT$(readlink "$l")" "$l"
+    done
+    touch "$SYSROOT/.complete"
 fi
 
+# --- Official Qt ----------------------------------------------------------------
+QTDIR="$WORKDIR/qt/$QT_VERSION/gcc_64"
+if [ ! -x "$QTDIR/bin/qmake" ] && [ ! -x "$QTDIR/bin/qtpaths" ]; then
+    log "Downloading Qt $QT_VERSION (official binaries)"
+    [ -x "$WORKDIR/aqt-venv/bin/aqt" ] || {
+        python3 -m venv "$WORKDIR/aqt-venv"
+        "$WORKDIR/aqt-venv/bin/pip" install -q aqtinstall
+    }
+    # Some download.qt.io mirrors serve stale archives that fail aqt's checksum
+    # check (checksums always come from qt.io itself): try other mirrors then.
+    ok=0
+    for base in https://download.qt.io https://qt.mirror.constant.com https://mirrors.ocf.berkeley.edu/qt; do
+        if "$WORKDIR/aqt-venv/bin/aqt" install-qt linux desktop "$QT_VERSION" linux_gcc_64 \
+               -m qt5compat qtpositioning qtimageformats -O "$WORKDIR/qt" -b "$base"; then
+            ok=1; break
+        fi
+        echo "Qt download from $base failed, trying the next mirror" >&2
+        rm -rf "${WORKDIR:?}/qt/$QT_VERSION"
+    done
+    [ $ok = 1 ] || { echo "could not download Qt $QT_VERSION" >&2; exit 1; }
+fi
+
+# --- Sources --------------------------------------------------------------------
 if [ -z "$TAG" ]; then
     TAG=$(git ls-remote --tags --refs https://github.com/qcad/qcad.git 'v[0-9][0-9].*' |
           awk -F/ '{print $3}' | sort -V | tail -1)
 fi
 VERSION=${TAG#v}
-log "Building QCAD $TAG with Qt $QTVER in $WORKDIR ($JOBS jobs)"
+log "Building QCAD $TAG with Qt $QT_VERSION in $WORKDIR ($JOBS jobs)"
 
 # All three repos must sit side by side: the jsapi CMake files use ../qcad.
 for repo in qcad qtjsapi qcadjsapi; do
@@ -76,21 +143,45 @@ for repo in qcad qtjsapi qcadjsapi; do
     fi
 done
 
-log "Building qcad"
-cmake -S "$WORKDIR/qcad" -B "$WORKDIR/qcad/build" -G Ninja -DBUILD_QT6=ON -DCMAKE_BUILD_TYPE=Release >/dev/null
-ninja -C "$WORKDIR/qcad/build" -j"$JOBS"
+# --- Build ----------------------------------------------------------------------
+TOOLCHAIN="$WORKDIR/jammy-toolchain.cmake"
+cat > "$TOOLCHAIN" <<EOF
+# Compile with clang against the Ubuntu 22.04 system root
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR x86_64)
+set(CMAKE_SYSROOT "$SYSROOT")
+set(CMAKE_C_COMPILER clang)
+set(CMAKE_CXX_COMPILER clang++)
+set(CMAKE_C_COMPILER_TARGET x86_64-linux-gnu)
+set(CMAKE_CXX_COMPILER_TARGET x86_64-linux-gnu)
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld")
+# QCAD core calls Xlib without linking it; make the dependency explicit
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld -Wl,--push-state,--no-as-needed -lX11 -Wl,--pop-state")
+set(CMAKE_MODULE_LINKER_FLAGS_INIT "-fuse-ld=lld")
+# libraries/headers only from the sysroot; packages (Qt) live outside it
+set(CMAKE_FIND_ROOT_PATH "$SYSROOT")
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH)
+EOF
+build() {  # build <repo> [extra cmake args]
+    local repo=$1; shift
+    log "Building $repo"
+    cmake -S "$WORKDIR/$repo" -B "$WORKDIR/$repo/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" -DCMAKE_PREFIX_PATH="$QTDIR" "$@" >/dev/null
+    ninja -C "$WORKDIR/$repo/build" -j"$JOBS"
+}
+build qcad -DBUILD_QT6=ON
 # QCAD's Qt 6 build has no script engine of its own: it comes from these two
-# (output lands in qcad/release and qcad/plugins).
-log "Building qtjsapi"
-cmake -S "$WORKDIR/qtjsapi" -B "$WORKDIR/qtjsapi/build" -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null
-ninja -C "$WORKDIR/qtjsapi/build" -j"$JOBS"
-log "Building qcadjsapi"
-cmake -S "$WORKDIR/qcadjsapi" -B "$WORKDIR/qcadjsapi/build" -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null
-ninja -C "$WORKDIR/qcadjsapi/build" -j"$JOBS"
+# (their output lands in qcad/release and qcad/plugins).
+build qtjsapi
+build qcadjsapi
 for f in release/qcad-bin release/libqtjsapi.so plugins/libqcadjsapi.so plugins/designer/libqcadcustomwidgets.so; do
     [ -f "$WORKDIR/qcad/$f" ] || { echo "build output missing: $f" >&2; exit 1; }
 done
 
+# --- Package --------------------------------------------------------------------
 log "Packaging"
 SRC="$WORKDIR/qcad"
 ARCH=$(dpkg --print-architecture)
@@ -124,7 +215,9 @@ find "$APP" -name '*.pro' -delete -o -name '*.pri' -delete -o -name '*.ts' -dele
 
 # Bundle Qt: copy the Qt plugins QCAD needs into <app>/plugins (QCAD
 # replaces Qt's library path with that folder, and qt.conf points there).
-QTPLUG=/usr/lib/$MULTIARCH/qt6/plugins
+QTPREFIX=$QTDIR
+QTPLUG=$QTPREFIX/plugins
+QTLIB=$QTPREFIX/lib; [ -d "$QTLIB" ] || QTLIB=/usr/lib/$MULTIARCH
 for cat in imageformats iconengines printsupport sqldrivers platforms \
            platformthemes xcbglintegrations wayland-shell-integration \
            wayland-graphics-integration-client wayland-decoration-client \
@@ -142,21 +235,37 @@ rm -rf "$APP/plugins/egldeviceintegrations"
 # graphics drivers, X11/Wayland client core, fontconfig, dbus, ...).
 EXCLUDE='^(linux-vdso|ld-linux|libc|libm|libdl|libpthread|librt|libresolv|libutil|libstdc\+\+|libgcc_s|libGL|libGLX|libGLdispatch|libOpenGL|libEGL|libGLESv2|libgbm|libdrm|libvulkan|libX11|libX11-xcb|libXau|libXdmcp|libxcb|libfontconfig|libfreetype|libexpat|libz|libdbus-1|libsystemd|libudev|libwayland-client|libwayland-cursor|libwayland-egl|libasound|libuuid|libgssapi_krb5|libkrb5|libk5crypto|libkrb5support|libcom_err|libkeyutils|libgnutls|libnettle|libhogweed|libgmp|libp11-kit|libtasn1|libidn2|libunistring|libffi|libselinux|libpcre2-8|libcap|libssl|libcrypto|libavahi-common|libavahi-client)\.so'
 mkdir -p "$APP/lib"
-LIBDIRS="$APP:$APP/lib:$APP/plugins"
+LIBDIRS="$APP:$APP/lib:$APP/plugins:$QTLIB"
+if [ "$SYSROOT" != / ]; then
+    LIBDIRS="$LIBDIRS:$SYSROOT/usr/lib/$MULTIARCH:$SYSROOT/lib/$MULTIARCH"
+    for LOADER in "$SYSROOT"/lib64/ld-linux-x86-64.so.2 "$SYSROOT"/usr/lib64/ld-linux-x86-64.so.2; do
+        [ -e "$LOADER" ] && break
+    done
+    listdeps() { "$LOADER" --list --library-path "$LIBDIRS" "$1"; }
+else
+    listdeps() { LD_LIBRARY_PATH="$LIBDIRS" ldd "$1"; }
+fi
 changed=1
 while [ $changed = 1 ]; do
     changed=0
     while read -r f; do
-        LD_LIBRARY_PATH="$LIBDIRS" ldd "$f" 2>/dev/null | awk '/=> \//{print $1" "$3}'
+        { listdeps "$f" 2>/dev/null || true; } | awk '/=> \//{print $1" "$3}'
     done < <(find "$APP" -type f \( -name '*.so*' -o -name qcad-bin \)) | sort -u |
     while read -r name path; do
+        [[ "$name" == */* ]] && continue   # the loader itself, e.g. /lib64/ld-linux...
         [[ "$name" =~ $EXCLUDE ]] && continue
         [[ "$path" == "$APP"* ]] && continue
         [ -e "$APP/lib/$name" ] && continue
+        if [ "$SYSROOT" != / ] && [[ "$path" != "$SYSROOT"/* && "$path" != "$QTLIB"/* ]]; then
+            # the target loader fell back to a build-host library: the
+            # sysroot lacks it, and bundling the host's copy would break
+            echo "ERROR: $name resolves outside the sysroot ($path)" >&2
+            exit 1
+        fi
         cp -L "$path" "$APP/lib/$name"; echo "bundled $name" >&2
         touch "$STAGE/.changed"
     done
-    [ -e "$STAGE/.changed" ] && { rm "$STAGE/.changed"; changed=1; }
+    if [ -e "$STAGE/.changed" ]; then rm "$STAGE/.changed"; changed=1; fi
 done
 cat > "$APP/qt.conf" <<'EOF'
 [Paths]
@@ -185,8 +294,8 @@ gzip -9n -c "$SRC/qcad.1" > "$ROOT/usr/share/man/man1/qcad.1.gz"
 cp "$SRC/LICENSE.txt" "$SRC/gpl-3.0.txt" "$SRC/gpl-3.0-exceptions.txt" "$SRC/cc-by-3.0.txt" "$ROOT/usr/share/doc/$PKG/"
 
 # Qt is bundled; depend only on the host libraries left out above. Package
-# names are valid on both Debian 13 and Ubuntu 24.04 (t64 variants).
-DEPS="libc6 (>= 2.38), libstdc++6 (>= 13), libgcc-s1, libgl1, libegl1, libopengl0, libx11-6, libx11-xcb1, libxcb1, libfontconfig1, libfreetype6, libexpat1, zlib1g, libdbus-1-3, libwayland-client0, libwayland-cursor0, libwayland-egl1, libgssapi-krb5-2, libgnutls30t64 | libgnutls30, libavahi-client3, libssl3t64 | libssl3, libffi8, libselinux1, libpcre2-8-0, libudev1, libsystemd0, libasound2t64 | libasound2, libdrm2, libgbm1, libxau6, libxdmcp6, libuuid1, libidn2-0, libunistring5 | libunistring2, libp11-kit0, libtasn1-6, libnettle8t64 | libnettle8, libhogweed6t64 | libhogweed6, libgmp10, libcap2, libkeyutils1, libcom-err2, libkrb5-3, libk5crypto3"
+# names exist on Ubuntu 22.04 and 24.04 and Debian 13 (t64 alternatives).
+DEPS="libc6 (>= 2.35), libstdc++6 (>= 12), libgcc-s1, libgl1, libegl1, libopengl0, libx11-6, libx11-xcb1, libxcb1, libfontconfig1, libfreetype6, libexpat1, zlib1g, libdbus-1-3, libwayland-client0, libwayland-cursor0, libwayland-egl1, libgssapi-krb5-2, libgnutls30t64 | libgnutls30, libavahi-client3, libssl3t64 | libssl3, libffi8, libselinux1, libpcre2-8-0, libudev1, libsystemd0, libasound2t64 | libasound2, libdrm2, libgbm1, libxau6, libxdmcp6, libuuid1, libidn2-0, libunistring5 | libunistring2, libp11-kit0, libtasn1-6, libnettle8t64 | libnettle8, libhogweed6t64 | libhogweed6, libgmp10, libcap2, libkeyutils1, libcom-err2, libkrb5-3, libk5crypto3"
 
 SIZE=$(du -sk --exclude=DEBIAN "$ROOT" | cut -f1)
 cat > "$ROOT/DEBIAN/control" <<EOF
@@ -220,4 +329,23 @@ chmod 755 "$ROOT/DEBIAN/postinst" "$ROOT/DEBIAN/postrm"
 chmod -R u+rwX,go+rX,go-w "$ROOT"
 mkdir -p "$OUT"
 dpkg-deb --root-owner-group -Zxz --build "$ROOT" "$OUT/${PKG}_${VERSION}_${ARCH}.deb"
-log "Done: $OUT/${PKG}_${VERSION}_${ARCH}.deb"
+DEB="$OUT/${PKG}_${VERSION}_${ARCH}.deb"
+
+# --- Self-check -----------------------------------------------------------------
+# Resolve every ELF file in the package with the Ubuntu 22.04 loader and
+# libraries: anything missing, too new, or found only on the build host fails.
+log "Checking the package against Ubuntu 22.04 libraries"
+CHECK=$(mktemp -d); trap 'rm -rf "$STAGE" "$CHECK"' EXIT
+dpkg-deb -x "$DEB" "$CHECK"
+CA=$CHECK/opt/qcad
+CLP=$CA:$CA/lib:$SYSROOT/usr/lib/$MULTIARCH:$SYSROOT/lib/$MULTIARCH
+PROBLEMS=$(find "$CA" -type f \( -name '*.so*' -o -name qcad-bin \) | while read -r f; do
+    { "$LOADER" --list --library-path "$CLP" "$f" 2>&1 || true; } |
+        grep -E "not found|=> /" | grep -vE "=> ($CHECK|$SYSROOT)/" | sed "s|^|${f#"$CA"/}: |" || true
+done | sort -u)
+if [ -n "$PROBLEMS" ]; then
+    echo "$PROBLEMS" | head -20 >&2
+    echo "ERROR: the package would not run on Ubuntu 22.04 (see above); removing $DEB" >&2
+    rm -f "$DEB"; exit 1
+fi
+log "Done: $DEB"
